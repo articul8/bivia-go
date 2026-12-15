@@ -15,6 +15,7 @@ package bivia
 import (
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -41,11 +42,18 @@ type Client struct {
 	// Models provides access to model discovery and capability endpoints.
 	Models *ModelsService
 
-	apiKey     string
-	baseURL    string
-	timeout    time.Duration
-	maxRetries int
-	httpClient *http.Client
+	// Audio provides access to the audio attribute classification endpoint.
+	Audio *AudioService
+
+	// Service provides access to health and readiness endpoints.
+	Service *ServiceService
+
+	apiKey         string
+	baseURL        string
+	timeout        time.Duration
+	maxRetries     int
+	defaultHeaders map[string]string
+	httpClient     *http.Client
 }
 
 // NewClient creates a new Bivia API client.
@@ -55,18 +63,28 @@ type Client struct {
 // to override.
 func NewClient(opts ...Option) *Client {
 	c := &Client{
-		apiKey:     os.Getenv("A8_API_KEY"),
-		baseURL:    defaultBaseURL,
-		timeout:    60 * time.Second,
-		maxRetries: 2,
+		apiKey:         os.Getenv("A8_API_KEY"),
+		baseURL:        defaultBaseURL,
+		timeout:        60 * time.Second,
+		maxRetries:     2,
+		defaultHeaders: make(map[string]string),
 	}
 
 	for _, opt := range opts {
 		opt(c)
 	}
 
-	c.httpClient = &http.Client{
-		Timeout: c.timeout,
+	c.baseURL = strings.TrimRight(c.baseURL, "/")
+
+	// Auto-set X-A8-Client-App if not already provided via WithDefaultHeaders.
+	if _, ok := c.defaultHeaders["X-A8-Client-App"]; !ok {
+		c.defaultHeaders["X-A8-Client-App"] = "bivia-go/" + Version
+	}
+
+	if c.httpClient == nil {
+		c.httpClient = &http.Client{
+			Timeout: c.timeout,
+		}
 	}
 
 	c.Decisions = &DecisionsService{client: c}
@@ -75,6 +93,8 @@ func NewClient(opts ...Option) *Client {
 	c.Batch = &BatchService{client: c}
 	c.Data = &DataService{client: c}
 	c.Models = &ModelsService{client: c}
+	c.Audio = &AudioService{client: c}
+	c.Service = &ServiceService{client: c}
 
 	return c
 }

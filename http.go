@@ -10,8 +10,11 @@ import (
 	"math/rand"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
+
+const maxRetryAfterDelay = 60 * time.Second
 
 // doRequest sends an HTTP request and decodes the JSON response into T.
 func doRequest[T any](c *Client, ctx context.Context, method, path string, body any) (T, error) {
@@ -29,15 +32,7 @@ func doRequest[T any](c *Client, ctx context.Context, method, path string, body 
 			return zero, err
 		}
 
-		// Check for Retry-After header in APIError
-		delay := backoff(attempt)
-		if apiErr, ok := err.(*APIError); ok && (apiErr.Status == 429 || apiErr.Status == 503) {
-			if ra, ok2 := apiErr.Body.(string); ok2 {
-				if secs, parseErr := strconv.ParseFloat(ra, 64); parseErr == nil {
-					delay = time.Duration(secs * float64(time.Second))
-				}
-			}
-		}
+		delay := retryDelay(attempt, err)
 
 		timer := time.NewTimer(delay)
 		select {
@@ -70,6 +65,9 @@ func doOnce[T any](c *Client, ctx context.Context, method, path string, body any
 		return zero, false, fmt.Errorf("bivia: failed to create request: %w", err)
 	}
 
+	for k, v := range c.defaultHeaders {
+		req.Header.Set(k, v)
+	}
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	req.Header.Set("Accept", "application/json")
 	if body != nil {
@@ -79,6 +77,9 @@ func doOnce[T any](c *Client, ctx context.Context, method, path string, body any
 	// Send request
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return zero, false, ctx.Err()
+		}
 		// Timeout and connection errors are retryable
 		return zero, true, fmt.Errorf("bivia: request failed: %w", err)
 	}
@@ -98,51 +99,101 @@ func doOnce[T any](c *Client, ctx context.Context, method, path string, body any
 		return result, false, nil
 	}
 
-	// Build API error
+	apiErr, retryable := parseAPIError(resp, respBody)
+	return zero, retryable, apiErr
+}
+
+// parseAPIError builds an *APIError from a non-2xx/3xx HTTP response and reports whether it is retryable.
+func parseAPIError(resp *http.Response, respBody []byte) (*APIError, bool) {
 	apiErr := &APIError{
-		Status:  resp.StatusCode,
-		Message: fmt.Sprintf("HTTP %d", resp.StatusCode),
+		Status:     resp.StatusCode,
+		Message:    fmt.Sprintf("HTTP %d", resp.StatusCode),
+		RetryAfter: resp.Header.Get("Retry-After"),
 	}
 
 	var parsed any
-	if json.Unmarshal(respBody, &parsed) == nil {
+	if len(respBody) > 0 && json.Unmarshal(respBody, &parsed) == nil {
 		apiErr.Body = parsed
-		// Try to extract a message from the body
 		if m, ok := parsed.(map[string]any); ok {
-			if detail, ok := m["detail"]; ok {
+			var msg string
+			if detail, ok := m["detail"]; ok && detail != nil {
 				switch v := detail.(type) {
 				case string:
-					apiErr.Message = v
+					msg = strings.TrimSpace(v)
 				case []any:
 					// FastAPI-style validation errors
 					msgs := make([]string, 0, len(v))
 					for _, item := range v {
 						if entry, ok := item.(map[string]any); ok {
-							msg, _ := entry["msg"].(string)
-							msgs = append(msgs, msg)
+							if entryMsg, ok := entry["msg"].(string); ok && entryMsg != "" {
+								msgs = append(msgs, entryMsg)
+							}
 						}
 					}
 					if len(msgs) > 0 {
-						apiErr.Message = fmt.Sprintf("%v", msgs)
+						msg = fmt.Sprintf("%v", msgs)
 					}
 				}
-			} else if errMsg, ok := m["error"]; ok {
-				if s, ok := errMsg.(string); ok {
-					apiErr.Message = s
+			}
+			if msg == "" {
+				if errMsg, ok := m["error"].(string); ok && strings.TrimSpace(errMsg) != "" {
+					msg = strings.TrimSpace(errMsg)
 				}
 			}
+			if msg == "" {
+				if mMsg, ok := m["message"].(string); ok && strings.TrimSpace(mMsg) != "" {
+					msg = strings.TrimSpace(mMsg)
+				}
+			}
+			if msg != "" {
+				apiErr.Message = msg
+			}
 		}
+	} else if trimmed := strings.TrimSpace(string(respBody)); trimmed != "" {
+		apiErr.Body = trimmed
+		apiErr.Message = trimmed
 	}
 
-	// Retry on 429, 503, and 5xx
 	retryable := resp.StatusCode == 429 || resp.StatusCode == 503 || resp.StatusCode >= 500
-	if retryable {
-		if ra := resp.Header.Get("Retry-After"); ra != "" {
-			apiErr.Body = ra // Carry Retry-After for the retry loop
+	return apiErr, retryable
+}
+
+// retryDelay chooses the retry wait duration, honoring Retry-After on 429/503 if valid.
+func retryDelay(attempt int, err error) time.Duration {
+	if apiErr, ok := err.(*APIError); ok && (apiErr.Status == 429 || apiErr.Status == 503) && apiErr.RetryAfter != "" {
+		if d, ok := parseRetryAfter(apiErr.RetryAfter); ok {
+			return d
 		}
 	}
+	return backoff(attempt)
+}
 
-	return zero, retryable, apiErr
+// parseRetryAfter parses a Retry-After header as either seconds or HTTP-date, clamped to [0, maxRetryAfterDelay].
+func parseRetryAfter(header string) (time.Duration, bool) {
+	h := strings.TrimSpace(header)
+	if h == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseFloat(h, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) {
+		if secs <= 0 {
+			return 0, true
+		}
+		if secs >= maxRetryAfterDelay.Seconds() {
+			return maxRetryAfterDelay, true
+		}
+		return time.Duration(secs * float64(time.Second)), true
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			return 0, true
+		}
+		if d > maxRetryAfterDelay {
+			d = maxRetryAfterDelay
+		}
+		return d, true
+	}
+	return 0, false
 }
 
 // backoff returns a jittered exponential backoff duration.

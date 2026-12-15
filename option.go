@@ -1,6 +1,10 @@
 package bivia
 
-import "time"
+import (
+	"net/http"
+	"strings"
+	"time"
+)
 
 // Option configures the Client.
 type Option func(*Client)
@@ -31,5 +35,26 @@ func WithTimeout(d time.Duration) Option {
 func WithMaxRetries(n int) Option {
 	return func(c *Client) {
 		c.maxRetries = n
+	}
+}
+
+// WithDefaultHeaders sets extra headers sent on every request.
+// Authorization, Accept, and Content-Type are reserved and will be filtered out.
+func WithDefaultHeaders(headers map[string]string) Option {
+	return func(c *Client) {
+		for k, v := range headers {
+			low := strings.ToLower(k)
+			if low == "authorization" || low == "accept" || low == "content-type" {
+				continue
+			}
+			c.defaultHeaders[http.CanonicalHeaderKey(k)] = v
+		}
+	}
+}
+
+// WithHTTPClient sets a custom *http.Client for API requests.
+func WithHTTPClient(hc *http.Client) Option {
+	return func(c *Client) {
+		c.httpClient = hc
 	}
 }

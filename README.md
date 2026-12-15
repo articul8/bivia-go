@@ -4,7 +4,7 @@
 
 Go client for [Bivia](https://articul8.ai/bivia) by [Articul8 AI](https://articul8.ai). See [bivia](https://github.com/articul8/bivia) for full documentation and examples.
 
-Zero external dependencies — stdlib only.
+Zero external dependencies — stdlib only. Supports JSON and multipart file uploads.
 
 ## Install
 
@@ -101,6 +101,27 @@ video, _ := client.Grounding.Video(ctx, &bivia.GroundVideoParams{
 })
 ```
 
+### File uploads
+
+Send files directly instead of base64-encoding them. Use `WithFile` on any endpoint:
+
+```go
+f, _ := os.Open("photo.jpg")
+defer f.Close()
+
+ground, _ := client.Grounding.Image(ctx, &bivia.GroundImageParams{
+    Question: "the damage",
+}, bivia.WithFile("image", "photo.jpg", f))
+
+// Multiple files
+doc, _ := os.Open("contract.pdf")
+defer doc.Close()
+
+result, _ := client.Decisions.Boolean(ctx, &bivia.BooleanParams{
+    Question: "Does this contract have an auto-renewal clause?",
+}, bivia.WithFile("document", "contract.pdf", doc))
+```
+
 ### Batch
 
 ```go
@@ -185,4 +206,4 @@ if err != nil {
 
 ## License
 
-See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE).

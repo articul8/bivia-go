@@ -6,10 +6,12 @@ import "fmt"
 type APIError struct {
 	// Status is the HTTP status code.
 	Status int
-	// Body is the decoded response body, if available.
+	// Body is the decoded response body (parsed JSON or raw text), if available.
 	Body any
 	// Message is a human-readable error description.
 	Message string
+	// RetryAfter is the raw Retry-After HTTP header value, if present.
+	RetryAfter string
 }
 
 // Error implements the error interface.
